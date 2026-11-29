@@ -6,7 +6,8 @@ import { UI } from './components/UI';
 import { ExplorePanel } from './components/ExplorePanel';
 import TreeSubmissionModal from './components/TreeSubmissionModal';
 import SubmissionModal from './components/SubmissionModal';
-import { fetchStations, connectToBirdNET, getImageURL, startSimulation, stopSimulation, addSightingToCache, loadSightingsFromCache, startTreeSimulation, stopTreeSimulation, fetchINaturalistObservations } from './services/dataService';
+import { fetchStationsWithSource, connectToBirdNET, getImageURL, startSimulation, stopSimulation, addSightingToCache, loadSightingsFromCache, startTreeSimulation, stopTreeSimulation, fetchINaturalistObservations } from './services/dataService';
+import { useOnlineStatus } from './components/PWAControls';
 import { getCountryCenter } from './services/worldGeography';
 import { allNamedStars } from './services/constellationData';
 import { useFirebaseAuth } from './components/FirebaseProvider';
@@ -350,6 +351,9 @@ const App: React.FC = () => {
     const [isGmpQuotaExceeded, setIsGmpQuotaExceeded] = useState(false);
     const [videoHistory, setVideoHistory] = useState<VideoCreationRecord[]>([]);
     const chatAbortRef = useRef<AbortController | null>(null);
+    const isOnline = useOnlineStatus();
+    const wasOnlineRef = useRef<boolean>(isOnline);
+    const lastSightingCacheWriteRef = useRef<number>(0);
 
     useEffect(() => {
         const handleQuotaExceeded = () => setIsGmpQuotaExceeded(true);
@@ -605,6 +609,10 @@ const App: React.FC = () => {
         setSidebarSightings(prev => [sighting, ...prev.slice(0, MAX_SIDEBAR_ITEMS - 1)]);
         setTotalSubmissions(prev => prev + 1);
         setLatestSubmission(sighting);
+        if (Date.now() - lastSightingCacheWriteRef.current > 8000) {
+            lastSightingCacheWriteRef.current = Date.now();
+            void addSightingToCache(sighting);
+        }
     }, []);
 
     const handleNewTreeSighting = useCallback(async (sighting: Omit<TreeSighting, 'id' | 'createdAt' | 'imageUrl'>) => {
@@ -614,17 +622,42 @@ const App: React.FC = () => {
     }, []);
 
     useEffect(() => {
-        fetchStations().then(setBaseStations).catch(console.error);
-        fetchINaturalistObservations().then(setInatObservations).catch(console.error);
-        
-        const inatTimer = setInterval(() => { 
-            fetchINaturalistObservations().then(setInatObservations); 
-        }, 180000); 
+        loadSightingsFromCache()
+            .then((cached) => {
+                if (cached.length > 0) {
+                    setBirdSightings((prev) => (prev.length === 0 ? cached.slice(0, 40) : prev));
+                    setSidebarSightings((prev) => (prev.length === 0 ? cached.slice(0, MAX_SIDEBAR_ITEMS) : prev));
+                    setTotalSubmissions((prev) => (prev === 0 ? cached.length : prev));
+                }
+            })
+            .catch(() => {});
 
-        const cleanupBird = connectToBirdNET(handleNewSighting, () => setStatusMessage('BirdNET Live Stream Active'), () => setStatusMessage('Reconnecting to BirdNET...'));
+        fetchStationsWithSource()
+            .then(({ stations, source }) => {
+                setBaseStations(stations);
+                if (source === 'cache') {
+                    setStatusMessage(`Offline mode — ${stations.length.toLocaleString()} cached radio stations ready`);
+                } else if (source === 'bundled') {
+                    setStatusMessage(`Offline mode — ${stations.length.toLocaleString()} bundled radio stations ready`);
+                }
+            })
+            .catch(console.error);
+
+        fetchINaturalistObservations().then(setInatObservations).catch(console.error);
+
+        const inatTimer = setInterval(() => {
+            if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+                fetchINaturalistObservations().then(setInatObservations);
+            }
+        }, 180000);
+
+        const cleanupBird = connectToBirdNET(handleNewSighting, () => setStatusMessage('BirdNET Live Stream Active'), () => setStatusMessage(navigator.onLine ? 'Reconnecting to BirdNET...' : 'Offline mode — cached detections active'));
         startSimulation(handleNewSighting);
         startTreeSimulation(handleNewTreeSighting);
-        
+
+        const handleOfflineReady = () => {
+            setStatusMessage('App assets cached for offline use');
+        };
         const handleReturn = () => {
             setCelestialFlyToTarget(null);
             setFlyToTarget({ lat: 0, lon: 0 });
@@ -635,18 +668,38 @@ const App: React.FC = () => {
             setFlyToTarget({ lat: 0, lon: 0 });
             setCelestialFlyToTarget(null);
         };
+        window.addEventListener('pwa-offline-ready', handleOfflineReady);
         window.addEventListener('return-to-earth', handleReturn);
         window.addEventListener('trigger-celestial-tab', handleCelestialGesture);
-        
-        return () => { 
-            cleanupBird(); 
-            stopSimulation(); 
-            stopTreeSimulation(); 
-            clearInterval(inatTimer); 
+
+        return () => {
+            cleanupBird();
+            stopSimulation();
+            stopTreeSimulation();
+            clearInterval(inatTimer);
+            window.removeEventListener('pwa-offline-ready', handleOfflineReady);
             window.removeEventListener('return-to-earth', handleReturn);
             window.removeEventListener('trigger-celestial-tab', handleCelestialGesture);
         };
     }, [handleNewSighting, handleNewTreeSighting]);
+
+    useEffect(() => {
+        if (!wasOnlineRef.current && isOnline) {
+            setStatusMessage('Back online — syncing live radio directory...');
+            fetchStationsWithSource()
+                .then(({ stations, source }) => {
+                    setBaseStations(stations);
+                    if (source === 'live') {
+                        setStatusMessage(`Synced ${stations.length.toLocaleString()} live radio stations`);
+                    }
+                })
+                .catch(() => {});
+            fetchINaturalistObservations().then(setInatObservations).catch(() => {});
+        } else if (wasOnlineRef.current && !isOnline) {
+            setStatusMessage('Offline mode — cached radio directory & 3D scope active');
+        }
+        wasOnlineRef.current = isOnline;
+    }, [isOnline]);
 
     const clearStallWatchdog = useCallback(() => {
         if (stallTimeoutRef.current !== null) {
@@ -977,6 +1030,15 @@ const App: React.FC = () => {
 
     useEffect(() => {
         if (currentStation && audioRef.current) {
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                clearStallWatchdog();
+                setIsAudioLoading(false);
+                setIsPlaying(false);
+                setAudioError('Offline mode — live audio streaming requires internet');
+                setStatusMessage(`Offline — viewing cached metadata for ${currentStation.name}`);
+                return;
+            }
+
             const sessionId = ++playbackSessionRef.current;
             hasCalledResolveRef.current = false;
             activeRelayNameRef.current = null;

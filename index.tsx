@@ -1,9 +1,17 @@
 
 import React from 'react';
 import ReactDOM from 'react-dom/client';
+import { registerSW } from 'virtual:pwa-register';
 import App from './App';
 import { FirebaseProvider } from './components/FirebaseProvider';
 import { ErrorBoundary } from './components/ErrorBoundary';
+
+registerSW({
+  immediate: true,
+  onOfflineReady() {
+    window.dispatchEvent(new CustomEvent('pwa-offline-ready'));
+  },
+});
 
 // Global Google Maps Platform quota and auth failure detection
 (window as unknown as { gm_authFailure?: () => void }).gm_authFailure = () => {

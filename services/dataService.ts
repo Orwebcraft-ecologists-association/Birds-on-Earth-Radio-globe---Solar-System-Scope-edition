@@ -59,19 +59,18 @@ const getApiServers = async (): Promise<string[]> => {
     }
 };
 
-export const fetchStations = async (): Promise<RadioStation[]> => {
-    /**
-     * Helper function to validate and clean a station before adding it to the map.
-     * @param station The station object to process.
-     * @param stationMap The map to add the valid station to.
-     */
+export interface StationsFetchResult {
+    stations: RadioStation[];
+    source: 'live' | 'cache' | 'bundled';
+    updatedAt?: number;
+}
+
+export const fetchStationsWithSource = async (): Promise<StationsFetchResult> => {
     const processAndAddStation = (station: RadioStation, stationMap: Map<string, RadioStation>) => {
-        // 1. Validation: Ensure essential fields exist and are valid.
         if (!station || !station.stationuuid) return;
         if (!station.url_resolved || typeof station.url_resolved !== 'string' || station.url_resolved.trim() === '') return;
         if (!station.country || typeof station.country !== 'string' || station.country.trim() === '') return;
 
-        // 2. Cleaning & Geographic Repair: Standardize fields and ensure true city/country coordinates on land.
         const cleanedStation = cleanStationData(station);
         if (
             !Number.isFinite(cleanedStation.geo_lat) ||
@@ -85,20 +84,33 @@ export const fetchStations = async (): Promise<RadioStation[]> => {
             return;
         }
 
-        // 3. Add to map: The station is valid, clean, and truly located.
         stationMap.set(cleanedStation.stationuuid, cleanedStation);
     };
-    
+
+    const getBundledStations = (): RadioStation[] => {
+        const stationMap = new Map<string, RadioStation>();
+        prepackagedStations.forEach(station => processAndAddStation(station, stationMap));
+        return Array.from(stationMap.values());
+    };
+
+    // If explicitly offline, return IndexedDB cached stations immediately without waiting on network timeouts
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        const cached = await loadStationsFromCache();
+        if (cached && cached.stations.length > 0) {
+            return { stations: cached.stations, source: 'cache', updatedAt: cached.updatedAt };
+        }
+        return { stations: getBundledStations(), source: 'bundled' };
+    }
+
     try {
         const servers = await getApiServers();
-        // Take the first 6 randomized servers and request them in parallel.
-        const promises = servers.slice(0, 6).map(server => 
+        const promises = servers.slice(0, 6).map(server =>
             new Promise<RadioStation[]>(async (resolve, reject) => {
                 try {
                     const baseUrl = `https://${server}`;
                     const url = `${baseUrl}/json/stations/byvotes?limit=10000&hidebroken=true`;
                     const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
-                    
+
                     if (!response.ok) {
                         return reject(new Error(`Server ${server} status ${response.status}`));
                     }
@@ -112,41 +124,41 @@ export const fetchStations = async (): Promise<RadioStation[]> => {
                 }
             })
         );
-        
-        // Wait for the first promise to successfully resolve.
+
         const liveStations = await new Promise<RadioStation[]>((resolve, reject) => {
             let rejectedCount = 0;
             if (promises.length === 0) {
-                return reject(new Error("No promises were provided to race."));
+                return reject(new Error('No promises were provided to race.'));
             }
             promises.forEach(p => {
                 p.then(resolve).catch(() => {
                     rejectedCount++;
                     if (rejectedCount === promises.length) {
-                        reject(new Error("All fetch attempts failed."));
+                        reject(new Error('All fetch attempts failed.'));
                     }
                 });
             });
         });
 
-        // Merge live data with curated prepackaged data, prioritizing verified prepackaged URLs.
         const stationMap = new Map<string, RadioStation>();
         liveStations.forEach(station => processAndAddStation(station, stationMap));
         prepackagedStations.forEach(station => processAndAddStation(station, stationMap));
 
         const combinedStations = Array.from(stationMap.values());
-        console.log(`Successfully fetched ${liveStations.length} live stations. Total valid & clean stations: ${combinedStations.length}.`);
-        return combinedStations;
-
-    } catch (error) {
-        // This catch block is hit if all parallel promises fail.
-        console.warn('Could not fetch live station updates. Using the built-in station directory.');
-        const stationMap = new Map<string, RadioStation>();
-        prepackagedStations.forEach(station => processAndAddStation(station, stationMap));
-        const cleanedStations = Array.from(stationMap.values());
-        console.log(`Using ${cleanedStations.length} valid & clean prepackaged stations.`);
-        return cleanedStations;
+        void saveStationsToCache(combinedStations);
+        return { stations: combinedStations, source: 'live', updatedAt: Date.now() };
+    } catch {
+        const cached = await loadStationsFromCache();
+        if (cached && cached.stations.length > 0) {
+            return { stations: cached.stations, source: 'cache', updatedAt: cached.updatedAt };
+        }
+        return { stations: getBundledStations(), source: 'bundled' };
     }
+};
+
+export const fetchStations = async (): Promise<RadioStation[]> => {
+    const result = await fetchStationsWithSource();
+    return result.stations;
 };
 
 
@@ -444,12 +456,15 @@ export const getImageURL = async (scientificName: string, cache: Map<string, str
     }
 };
 
-// === IndexedDB Caching for Bird Sightings ===
+// === IndexedDB Caching for Bird Sightings & Radio Station Metadata ===
 
 const DB_NAME = 'BirdsOnEarthDB';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const SIGHTINGS_STORE = 'sightings';
+const STATIONS_STORE = 'stations';
+const STATIONS_CACHE_KEY = 'radio_directory_v1';
 const CACHE_MAX_AGE = 24 * 60 * 60 * 1000; // 24 hours
+const STATIONS_CACHE_MAX_AGE = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -475,6 +490,9 @@ const initDB = (): Promise<IDBDatabase> => {
                     const store = dbInstance.createObjectStore(SIGHTINGS_STORE, { keyPath: 'id' });
                     store.createIndex('createdAt', 'createdAt', { unique: false });
                 }
+                if (!dbInstance.objectStoreNames.contains(STATIONS_STORE)) {
+                    dbInstance.createObjectStore(STATIONS_STORE, { keyPath: 'id' });
+                }
             };
         } catch (error) {
             console.error('IndexedDB is not supported or is blocked.');
@@ -482,6 +500,56 @@ const initDB = (): Promise<IDBDatabase> => {
         }
     });
     return dbPromise;
+};
+
+export const saveStationsToCache = async (stations: RadioStation[]): Promise<void> => {
+    if (!Array.isArray(stations) || stations.length === 0) return;
+    try {
+        const db = await initDB();
+        const transaction = db.transaction(STATIONS_STORE, 'readwrite');
+        const store = transaction.objectStore(STATIONS_STORE);
+        store.put({
+            id: STATIONS_CACHE_KEY,
+            updatedAt: Date.now(),
+            stations,
+        });
+        await new Promise<void>((resolve, reject) => {
+            transaction.oncomplete = () => resolve();
+            transaction.onerror = () => reject(transaction.error);
+        });
+    } catch (error) {
+        console.warn('Could not save station metadata to cache:', error);
+    }
+};
+
+export const loadStationsFromCache = async (): Promise<{ stations: RadioStation[]; updatedAt: number } | null> => {
+    try {
+        const db = await initDB();
+        const transaction = db.transaction(STATIONS_STORE, 'readonly');
+        const store = transaction.objectStore(STATIONS_STORE);
+        const request = store.get(STATIONS_CACHE_KEY);
+
+        return await new Promise((resolve, reject) => {
+            request.onsuccess = () => {
+                const record = request.result as { stations?: RadioStation[]; updatedAt?: number } | undefined;
+                if (
+                    record &&
+                    Array.isArray(record.stations) &&
+                    record.stations.length > 0 &&
+                    typeof record.updatedAt === 'number' &&
+                    Date.now() - record.updatedAt <= STATIONS_CACHE_MAX_AGE
+                ) {
+                    resolve({ stations: record.stations, updatedAt: record.updatedAt });
+                } else {
+                    resolve(null);
+                }
+            };
+            request.onerror = () => reject(request.error);
+        });
+    } catch (error) {
+        console.warn('Could not load station metadata from cache:', error);
+        return null;
+    }
 };
 
 export const addSightingToCache = async (sighting: BirdSighting): Promise<void> => {

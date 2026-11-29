@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="spaceBg" cx="50%" cy="45%" r="65%">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#020617" />
+    </radialGradient>
+    <radialGradient id="globeGrad" cx="38%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="55%" stop-color="#0284c7" />
+      <stop offset="100%" stop-color="#0c4a6e" />
+    </radialGradient>
+    <linearGradient id="waveGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee" />
+      <stop offset="100%" stop-color="#3b82f6" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#spaceBg)" />
+  <circle cx="96" cy="96" r="4" fill="#e2e8f0" opacity="0.8" />
+  <circle cx="416" cy="112" r="5" fill="#38bdf8" opacity="0.85" />
+  <circle cx="404" cy="396" r="3.5" fill="#e2e8f0" opacity="0.7" />
+  <circle cx="110" cy="404" r="3" fill="#22d3ee" opacity="0.7" />
+  <!-- Orbital ring -->
+  <ellipse cx="256" cy="256" rx="196" ry="74" transform="rotate(-24 256 256)" fill="none" stroke="url(#waveGrad)" stroke-width="10" stroke-linecap="round" opacity="0.55" />
+  <!-- Earth sphere -->
+  <circle cx="256" cy="256" r="124" fill="url(#globeGrad)" stroke="#7dd3fc" stroke-width="5" />
+  <!-- Stylized continent -->
+  <path d="M190 212c24-18 56-16 74 4 14 15 10 42-6 58-18 18-48 22-66 4-14-14-18-52-2-66z" fill="#10b981" opacity="0.55" />
+  <path d="M292 272c18-10 42-4 50 14 7 16-6 42-24 46-18 4-36-12-38-30-2-12 2-24 12-30z" fill="#34d399" opacity="0.45" />
+  <!-- Stylized bird silhouette in flight -->
+  <path d="M164 252c26-30 62-36 92-12 28-36 68-42 104-20-26 8-48 24-66 46 22 10 40 24 54 42-34-12-66-12-94 0-12 22-34 38-60 44 12-20 14-42 4-62-12-16-22-26-34-38z" fill="#ffffff" />
+  <!-- Radio broadcast arcs -->
+  <path d="M352 140a64 64 0 0 1 38 46" fill="none" stroke="#22d3ee" stroke-width="12" stroke-linecap="round" />
+  <path d="M368 106a100 100 0 0 1 60 72" fill="none" stroke="#38bdf8" stroke-width="12" stroke-linecap="round" opacity="0.85" />
+</svg>

@@ -30,6 +30,7 @@ import { LiveVoicePanel } from './LiveVoicePanel';
 import { VideoStudioPanel } from './VideoStudioPanel';
 import { getWikipediaUrl } from '../services/dataService';
 import { getCountryCenter } from '../services/worldGeography';
+import { OfflineIndicator, PWAInstallButton } from './PWAControls';
 
 interface UIProps {
     statusMessage: string;
@@ -578,6 +579,8 @@ export const UI: React.FC<UIProps> = (props) => {
                 </p>
             </div>
 
+            <OfflineIndicator stationCount={uniqueRadioStations.length} />
+
             <PlanetSlider isVisible={isUiVisible && activeTab === 'celestial'} onSelectTarget={onSelectCelestialTarget} />
 
             {pinnedData && (
@@ -652,6 +655,7 @@ export const UI: React.FC<UIProps> = (props) => {
                             {viewMode === 'map' ? '3D Globe' : 'Google Maps'}
                         </button>
                     )}
+                    <PWAInstallButton />
                     <button
                         onClick={onToggleUIVisibility}
                         className="px-3 py-2 bg-slate-950/92 rounded-xl border border-white/15 text-[10px] font-black uppercase tracking-wider text-slate-200 hover:bg-slate-800 transition-all shadow-xl"
