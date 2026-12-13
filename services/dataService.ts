@@ -468,7 +468,14 @@ const STATIONS_CACHE_MAX_AGE = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
+const resetDBConnection = () => {
+    dbPromise = null;
+};
+
 const initDB = (): Promise<IDBDatabase> => {
+    if (typeof indexedDB === 'undefined') {
+        return Promise.reject(new Error('IndexedDB is unavailable in this environment.'));
+    }
     if (dbPromise) return dbPromise;
 
     dbPromise = new Promise((resolve, reject) => {
@@ -476,12 +483,29 @@ const initDB = (): Promise<IDBDatabase> => {
             const request = indexedDB.open(DB_NAME, DB_VERSION);
 
             request.onerror = () => {
-                console.error('Error opening IndexedDB');
-                reject('Error opening IndexedDB');
+                resetDBConnection();
+                reject(request.error || new Error('Error opening IndexedDB'));
+            };
+
+            request.onblocked = () => {
+                resetDBConnection();
+                reject(new Error('IndexedDB upgrade blocked by an open connection.'));
             };
 
             request.onsuccess = () => {
-                resolve(request.result);
+                const db = request.result;
+                db.onversionchange = () => {
+                    try {
+                        db.close();
+                    } catch {
+                        // Ignore close errors
+                    }
+                    resetDBConnection();
+                };
+                db.onclose = () => {
+                    resetDBConnection();
+                };
+                resolve(db);
             };
 
             request.onupgradeneeded = (event) => {
@@ -495,27 +519,62 @@ const initDB = (): Promise<IDBDatabase> => {
                 }
             };
         } catch (error) {
-            console.error('IndexedDB is not supported or is blocked.');
+            resetDBConnection();
             reject(error);
         }
     });
     return dbPromise;
 };
 
+const isClosingConnectionError = (error: unknown): boolean => {
+    if (!error || typeof error !== 'object') return false;
+    const err = error as { name?: unknown; message?: unknown };
+    const name = typeof err.name === 'string' ? err.name : '';
+    const msg = typeof err.message === 'string' ? err.message.toLowerCase() : '';
+    return (
+        name === 'InvalidStateError' ||
+        msg.includes('connection is closing') ||
+        msg.includes('connection has been closed')
+    );
+};
+
+async function runDBTransaction<T>(
+    storeName: string,
+    mode: IDBTransactionMode,
+    executor: (transaction: IDBTransaction, store: IDBObjectStore) => Promise<T>
+): Promise<T> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+        let db: IDBDatabase;
+        try {
+            db = await initDB();
+            const transaction = db.transaction(storeName, mode);
+            const store = transaction.objectStore(storeName);
+            return await executor(transaction, store);
+        } catch (error) {
+            if (attempt === 0 && isClosingConnectionError(error)) {
+                resetDBConnection();
+                continue;
+            }
+            throw error;
+        }
+    }
+    throw new Error('IndexedDB transaction failed after reconnect.');
+}
+
 export const saveStationsToCache = async (stations: RadioStation[]): Promise<void> => {
     if (!Array.isArray(stations) || stations.length === 0) return;
     try {
-        const db = await initDB();
-        const transaction = db.transaction(STATIONS_STORE, 'readwrite');
-        const store = transaction.objectStore(STATIONS_STORE);
-        store.put({
-            id: STATIONS_CACHE_KEY,
-            updatedAt: Date.now(),
-            stations,
-        });
-        await new Promise<void>((resolve, reject) => {
-            transaction.oncomplete = () => resolve();
-            transaction.onerror = () => reject(transaction.error);
+        await runDBTransaction<void>(STATIONS_STORE, 'readwrite', (transaction, store) => {
+            store.put({
+                id: STATIONS_CACHE_KEY,
+                updatedAt: Date.now(),
+                stations,
+            });
+            return new Promise<void>((resolve, reject) => {
+                transaction.oncomplete = () => resolve();
+                transaction.onerror = () => reject(transaction.error);
+                transaction.onabort = () => reject(transaction.error || new Error('Transaction aborted'));
+            });
         });
     } catch (error) {
         console.warn('Could not save station metadata to cache:', error);
@@ -524,28 +583,30 @@ export const saveStationsToCache = async (stations: RadioStation[]): Promise<voi
 
 export const loadStationsFromCache = async (): Promise<{ stations: RadioStation[]; updatedAt: number } | null> => {
     try {
-        const db = await initDB();
-        const transaction = db.transaction(STATIONS_STORE, 'readonly');
-        const store = transaction.objectStore(STATIONS_STORE);
-        const request = store.get(STATIONS_CACHE_KEY);
-
-        return await new Promise((resolve, reject) => {
-            request.onsuccess = () => {
-                const record = request.result as { stations?: RadioStation[]; updatedAt?: number } | undefined;
-                if (
-                    record &&
-                    Array.isArray(record.stations) &&
-                    record.stations.length > 0 &&
-                    typeof record.updatedAt === 'number' &&
-                    Date.now() - record.updatedAt <= STATIONS_CACHE_MAX_AGE
-                ) {
-                    resolve({ stations: record.stations, updatedAt: record.updatedAt });
-                } else {
-                    resolve(null);
-                }
-            };
-            request.onerror = () => reject(request.error);
-        });
+        return await runDBTransaction<{ stations: RadioStation[]; updatedAt: number } | null>(
+            STATIONS_STORE,
+            'readonly',
+            (_transaction, store) => {
+                const request = store.get(STATIONS_CACHE_KEY);
+                return new Promise((resolve, reject) => {
+                    request.onsuccess = () => {
+                        const record = request.result as { stations?: RadioStation[]; updatedAt?: number } | undefined;
+                        if (
+                            record &&
+                            Array.isArray(record.stations) &&
+                            record.stations.length > 0 &&
+                            typeof record.updatedAt === 'number' &&
+                            Date.now() - record.updatedAt <= STATIONS_CACHE_MAX_AGE
+                        ) {
+                            resolve({ stations: record.stations, updatedAt: record.updatedAt });
+                        } else {
+                            resolve(null);
+                        }
+                    };
+                    request.onerror = () => reject(request.error);
+                });
+            }
+        );
     } catch (error) {
         console.warn('Could not load station metadata from cache:', error);
         return null;
@@ -554,56 +615,55 @@ export const loadStationsFromCache = async (): Promise<{ stations: RadioStation[
 
 export const addSightingToCache = async (sighting: BirdSighting): Promise<void> => {
     try {
-        const db = await initDB();
-        const transaction = db.transaction(SIGHTINGS_STORE, 'readwrite');
-        const store = transaction.objectStore(SIGHTINGS_STORE);
-        store.put(sighting);
+        await runDBTransaction<void>(SIGHTINGS_STORE, 'readwrite', (transaction, store) => {
+            store.put(sighting);
 
-        // Clean up old sightings
-        const oldTimestamp = Date.now() - CACHE_MAX_AGE;
-        const index = store.index('createdAt');
-        const oldSightingsRequest = index.openKeyCursor(IDBKeyRange.upperBound(oldTimestamp));
+            // Clean up old sightings
+            if (store.indexNames.contains('createdAt')) {
+                const oldTimestamp = Date.now() - CACHE_MAX_AGE;
+                const index = store.index('createdAt');
+                const oldSightingsRequest = index.openKeyCursor(IDBKeyRange.upperBound(oldTimestamp));
 
-        oldSightingsRequest.onsuccess = () => {
-            const cursor = oldSightingsRequest.result;
-            if (cursor) {
-                store.delete(cursor.primaryKey);
-                cursor.continue();
+                oldSightingsRequest.onsuccess = () => {
+                    const cursor = oldSightingsRequest.result;
+                    if (cursor) {
+                        store.delete(cursor.primaryKey);
+                        cursor.continue();
+                    }
+                };
             }
-        };
 
-        await new Promise<void>((resolve, reject) => {
-            transaction.oncomplete = () => resolve();
-            transaction.onerror = () => reject(transaction.error);
+            return new Promise<void>((resolve, reject) => {
+                transaction.oncomplete = () => resolve();
+                transaction.onerror = () => reject(transaction.error);
+                transaction.onabort = () => reject(transaction.error || new Error('Transaction aborted'));
+            });
         });
     } catch (error) {
-        console.error('Could not add sighting to cache', error);
+        console.warn('Could not add sighting to cache:', error);
     }
 };
 
 export const loadSightingsFromCache = async (): Promise<BirdSighting[]> => {
     try {
-        const db = await initDB();
-        const transaction = db.transaction(SIGHTINGS_STORE, 'readonly');
-        const store = transaction.objectStore(SIGHTINGS_STORE);
+        return await runDBTransaction<BirdSighting[]>(SIGHTINGS_STORE, 'readonly', (_transaction, store) => {
+            const recentTimestamp = Date.now() - CACHE_MAX_AGE;
+            const request = store.indexNames.contains('createdAt')
+                ? store.index('createdAt').getAll(IDBKeyRange.lowerBound(recentTimestamp))
+                : store.getAll();
 
-        const recentTimestamp = Date.now() - CACHE_MAX_AGE;
-        const index = store.index('createdAt');
-        const request = index.getAll(IDBKeyRange.lowerBound(recentTimestamp));
-
-        return new Promise((resolve, reject) => {
-            request.onsuccess = () => {
-                const sightings = request.result.sort((a, b) => b.createdAt - a.createdAt);
-                console.log(`Loaded ${sightings.length} sightings from cache.`);
-                resolve(sightings);
-            };
-            request.onerror = () => {
-                console.error('Error loading sightings from cache', request.error);
-                reject(request.error);
-            };
+            return new Promise((resolve, reject) => {
+                request.onsuccess = () => {
+                    const sightings = (request.result as BirdSighting[])
+                        .filter((s) => typeof s.createdAt === 'number' && s.createdAt >= recentTimestamp)
+                        .sort((a, b) => b.createdAt - a.createdAt);
+                    resolve(sightings);
+                };
+                request.onerror = () => reject(request.error);
+            });
         });
     } catch (error) {
-        console.error('Could not load sightings from cache', error);
+        console.warn('Could not load sightings from cache:', error);
         return [];
     }
 };

@@ -17,10 +17,17 @@ export default defineConfig({
       enforce: 'post',
       transform(code, id) {
         if (id.includes('vite/dist/client/client.mjs')) {
-          return code.replace(
-            'transport.connect(createHMRHandler(handleMessage));',
-            '/* HMR WebSocket disabled */'
-          );
+          const startMarker = 'const transport = normalizeModuleRunnerTransport(';
+          const endMarker = 'let willUnload = false;';
+          const startIdx = code.indexOf(startMarker);
+          const endIdx = code.indexOf(endMarker);
+          if (startIdx !== -1 && endIdx > startIdx) {
+            return (
+              code.slice(0, startIdx) +
+              'const transport = normalizeModuleRunnerTransport({ connect() {}, disconnect() {}, send() {} });\n' +
+              code.slice(endIdx)
+            );
+          }
         }
         return null;
       },
